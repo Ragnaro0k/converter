@@ -283,24 +283,28 @@ void exportCamera(const std::string& pName, std::vector<ArcLengthTable>& pathLUT
     std::ofstream file(pName);
     int seconds = static_cast<int>(pathLUT.size());
     uint32_t version = 1;
-    uint32_t frameCount = seconds * 60;
+    float fps = 60.0;
+    uint32_t frameCount = (seconds - 1)*fps;
+    std::cout << frameCount << " of camera frames" << std::endl;
     glm::vec3 camPos;
     glm::vec3 camDir;
     glm::vec3 camUp = glm::vec3(0.0f, 1.0f, 0.0f);
     float viewT;
 
+    file << frameCount << "\n";
+    file << fps << "\n";
     for (int i = 0; i < seconds-1; ++i) {
-        for (size_t t = 0; t < 60; ++t) {
+        for (size_t t = 0; t < fps; ++t) {
 
             camPos = EvaluateHermiteArcLength(
                 pathLUT[i],
-                static_cast<float>(t) / 60.0f,
+                static_cast<float>(t) / fps,
                 jointSpeeds[i],
                 jointSpeeds[i + 1]
             );
 
             // Look-ahead time
-            viewT = static_cast<float>(t) / 60.0f + 0.5f;
+            viewT = static_cast<float>(t) / fps + 0.5f;
 
             int viewSegment = i;
 
@@ -325,7 +329,9 @@ void exportCamera(const std::string& pName, std::vector<ArcLengthTable>& pathLUT
             //camDir = glm::normalize(camDir);
             glm::vec3 pivot = camPos + camDir;
             glm::vec3 relativePosition = -camDir;
-            glm::mat4 view = glm::lookAt(camPos, camDir, glm::vec3(0.0f, 1.0f, 0.0f));
+            camPos = glm::vec3(camPos.x, -camPos.z, camPos.y);
+            camDir = glm::vec3(camDir.x, -camDir.z, camDir.y);
+            glm::mat4 view = glm::lookAt(camPos, camDir, glm::vec3(0.0f, 0.0f, 1.0f));
             file
                 << view[0][0] << " " << view[0][1] << " " << view[0][2] << " " << view[0][3] << " "
                 << view[1][0] << " " << view[1][1] << " " << view[1][2] << " " << view[1][3] << " "

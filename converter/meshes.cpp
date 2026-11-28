@@ -950,7 +950,7 @@ void ExportPaths(std::string pName, std::vector<Player>& players, int nPaths, bo
 	for (auto& pl : newPlayers) {
 		seconds = static_cast<int>(pl.positions.size()) > seconds ? static_cast<int>(pl.positions.size()) : seconds;
 	}
-	int fps = fps30 ? 30 : 60;
+	int fps = fps30 ? 30 : 120;
 	int frameCount = seconds * fps;
 	int objectCount = static_cast<int>(newPlayers.size());
 
