@@ -1,6 +1,6 @@
 ﻿
 find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
-add_executable(converter "converter.cpp" "converter.h" "meshes.cpp" "meshes.h" "camera.cpp" "camera.h")
+add_executable(converter "converter.cpp" "meshes.cpp" "meshes.h" "camera.cpp" "camera.h" "statistics.cpp" "statistics.h" "renderer.cpp" "renderer.h" "players.cpp" "players.h")
 
 add_custom_command(TARGET converter POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

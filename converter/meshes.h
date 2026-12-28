@@ -4,46 +4,21 @@
 #include <string>
 #include <glm/gtc/type_ptr.hpp>
 #include <limits>
+#include "players.h"
 
-/**
-* Container for a single imported mesh
-*/
+/** CPU-side geometry of one triangulated mesh in the viewer's Y-up coordinates. */
 struct Mesh {
 	std::vector<glm::vec3> vertices;
 	std::vector<uint32_t> triangles;
 	/** Name extracted from the .usd/.usda scene */
 	std::string name;
-	glm::vec3 centre = glm::vec3(0.0f);
+	glm::vec3 centre = glm::vec3(0.0f); ///< Mean vertex position computed during import.
 };
 
 /**
-* Container for a single player path
-*/
-struct Player {
-	std::string name;
-	std::vector<glm::vec3> positions;
-	glm::mat4 transform;
-	GLuint VAO;
-	GLuint VBO;
-	int id;
-	int pathStart = 0;
-};
-
-/**
-* Container for a version of imported meshes used for rendering
-*/
-struct RenderMesh {
-	std::vector<glm::vec3> vertices;
-	std::vector<uint32_t> triangles;
-	std::vector<glm::vec3> normals;
-	GLuint VAO;
-	GLuint VBO;
-	GLuint EBO;
-};
-
-/**
-* Bounding box used to crop the scene, player/camera paths and statistics/objects export
-*/
+ * Axis-aligned bounds in viewer coordinates.
+ * Includes both actual crop and full scene limits
+ */
 struct BoundingBox {
 	float Xplus = 0;
 	float Xminus = 0;
@@ -51,45 +26,28 @@ struct BoundingBox {
 	float Yminus = 0;
 	float Zplus = 0;
 	float Zminus = 0;
-	float lim_Xplus = std::numeric_limits<float>::min();
+
+	float lim_Xplus = std::numeric_limits<float>::lowest();
 	float lim_Xminus = std::numeric_limits<float>::max();
-	float lim_Yplus = std::numeric_limits<float>::min();
+	float lim_Yplus = std::numeric_limits<float>::lowest();
 	float lim_Yminus = std::numeric_limits<float>::max();
-	float lim_Zplus = std::numeric_limits<float>::min();
+	float lim_Zplus = std::numeric_limits<float>::lowest();
 	float lim_Zminus = std::numeric_limits<float>::max();
 };
 
-struct PathsExport {
-	int FPS = -1;
-	int seconds = -1;
-	int numObj = -1;
-	std::vector<std::vector<glm::mat4>> transforms;
-
-
-};
 /**
-* Exports animation of player paths frame by frame into a text based format, for Orchard Project
-* 
-* @param pName absolute path to the file
-* @param players container for player paths to be exported
-* @param nPaths number of desired paths (is always min size of the players container, if higher, additional paths are made by offsetting)
-* @param switch between 30 and 60 FPS export options
-*/
-void ExportPaths(std::string pName, std::vector<Player>& players, int nPaths, bool fps30);
-
-
-/**
-* Imports .usd/.usda scenes into program
-* 
-* Scenes get filtered for geometry objects and rotated and scaled accordingly
-* 
-* @param paths List of all directory paths to be imported
-* @param renderMesh Container for a copy of the scene used for rendering
-* @param randSampling Introduces random triangle filtering, higher value filters more triangles
-* @param box Container for the scene bounding box parametres
-* @return Containers with loaded and transformed meshes
-*/
-std::vector<Mesh> importMesh(const std::vector<std::string>& paths, std::vector<RenderMesh>& renderMesh, int randSampl, BoundingBox& box, glm::vec3 *target);
+ * Import and triangulate meshes from USD files. Apply their world transformations,
+ * convert them into viewer coordinates, and calculate the full scene bounds.
+ *
+ * @param paths Paths to the USD scene files.
+ * @param randSampl Triangle sampling factor: 1 keeps all triangles;
+ *                  larger values retain approximately 1/randSampl of them.
+ * @param box Output bounding box; reset to full scene bounds after import.
+ * @param target Non-null output pointer to the mean of the imported mesh centres;
+ *               unchanged if no meshes are imported.
+ * @return Transformed CPU-side meshes
+ */
+std::vector<Mesh> importMesh(const std::vector<std::string>& paths, int randSampl, BoundingBox& box, glm::vec3 *target);
 
 /**
 * Exports the entire imported scene in the .obj format
@@ -97,36 +55,13 @@ std::vector<Mesh> importMesh(const std::vector<std::string>& paths, std::vector<
 * @param meshes Containers with meshes included in the scene 
 * @param filename Name of the export file
 */
-void exportMeshes(const std::vector<Mesh>& meshes, const std::string& filename, bool &cubes, std::vector<Player> &players, int nPaths);
+void exportMeshes(const std::vector<Mesh>& meshes, const std::string& filename, bool cubes, std::vector<Player>& players, int nPaths, bool crop, BoundingBox& box);
 
 /**
-* Exports the imported scene in the .obj format according to bounding box limitations
-*
-* @param meshes Containers with meshes included in the scene
-* @param filename Name of the export file
-* @param box Bounding box limiting the dimensions of the scene
-*/
-void exportReduced(const std::vector<Mesh>& meshes, const std::string& filename, BoundingBox& box, bool &cubes, std::vector<Player>& players, int nPaths);
+ * Retain complete triangles with at least one vertex inside the current crop box.
+ * Remove unused vertices and remap indices per mesh.
+ */
+std::vector<Mesh> CropMeshes(const std::vector<Mesh>& meshes, BoundingBox& box);
 
-
-/**
-* Imports all player paths found in the breadcrumbs.usd file, crops them to the scene and prepares them for rendering
-* 
-* @param path File location
-* @param box Bounding box used to crop player paths
-* 
-* @return Vector of player containers
-*/
-std::vector<Player> importPlayers(const std::string& path, BoundingBox& box);
-
-
-/**
-* Exports scene statistics into .txt format
-* 
-* @param meshes Containers with meshes included in the scene
-* @param box Bounding box used to crop the scene if requested
-* @param fname Name of the export file
-* @param reduced option to crop the statistics to scene inside the bounding box
-*/
-void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduced, BoundingBox& box);
-
+/** Test whether a point is inside or on the boundary of the current crop box. */
+bool isInBounds(glm::vec3 vertex, BoundingBox& box);

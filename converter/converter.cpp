@@ -1,6 +1,5 @@
 ﻿// converter.cpp: Definuje vstupní bod pro aplikaci.
 //
-#include "converter.h"
 #include <glad/glad.h>
 #include "meshes.h"
 #include "camera.h"
@@ -17,14 +16,18 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <chrono>
+#include <algorithm>
+#include "renderer.h"
+#include "statistics.h"
+#include "players.h"
 
 
 using clockupdate = std::chrono::steady_clock;
 
+// Interactive orbit/editing mode and timed camera path preview.
 enum ProgramState {
 	CAM_STATIONARY,
-	CAM_POLY,
-	CAM_CURVE
+	CAM_MOVING
 };
 
 GLuint createShader() {
@@ -146,42 +149,6 @@ std::string saveFileTxt() {
 	return ""; // user canceled
 }
 
-std::string saveFileMotion() {
-	char filename[MAX_PATH] = "";
-
-	OPENFILENAMEA ofn{};
-	ofn.lStructSize = sizeof(ofn);
-	ofn.lpstrFilter = "MOTION Files (*.motion)\0*.motion\0All Files (*.*)\0*.*\0";
-	ofn.lpstrFile = filename;
-	ofn.nMaxFile = MAX_PATH;
-	ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
-	ofn.lpstrDefExt = "motion";
-
-	if (GetSaveFileNameA(&ofn)) {
-		return std::string(filename);
-	}
-
-	return ""; // user canceled
-}
-
-std::string saveFileCamera() {
-	char filename[MAX_PATH] = "";
-
-	OPENFILENAMEA ofn{};
-	ofn.lStructSize = sizeof(ofn);
-	ofn.lpstrFilter = "MOTION Files (*.camera)\0*.camera\0All Files (*.*)\0*.*\0";
-	ofn.lpstrFile = filename;
-	ofn.nMaxFile = MAX_PATH;
-	ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
-	ofn.lpstrDefExt = "camera";
-
-	if (GetSaveFileNameA(&ofn)) {
-		return std::string(filename);
-	}
-
-	return ""; // user canceled
-}
-
 std::string openFile() {
 	char filename[MAX_PATH] = "";
 
@@ -198,14 +165,15 @@ std::string openFile() {
 	return "";
 }
 
-
+// Extract the filename for displaying paths in the UI.
 std::string getName(const std::string& path) {
 	size_t pos = path.find_last_of("/\\");
 	if (pos == std::string::npos) return path;
 	return path.substr(pos + 1);
 }
 
-float GetTimeDelta(auto &lastUpdate, float speed) {
+// Return elapsed seconds scaled by playback speed and advance the stored timestamp.
+float GetTimeDelta(auto& lastUpdate, float speed) {
 	auto now = clockupdate::now();
 
 	float delta =
@@ -247,34 +215,35 @@ int main()
 
 	GLuint shader = createShader();
 
-	
+
 	// UI interactions
-	std::vector<std::string> paths; // list of paths of scenes included to be imported
+	std::vector<std::string> paths; // USD scene files selected for import.
 	float moveSpeed = 5.0f; // pan movement speed modifier
 	float zoomSpeed = 50.0f; // zoom speed modifier
-	bool wireframe = false; // wireframe rendering option switch
-	bool playerCubes = false;
-	int selectedPath = -1; // selected path to .usd scene
-	int selectedPlayer = -1; // selected player path from the list
-	int randomSampling = 1; // random sampling option variable
-	uint32_t nFaces = 0; // total number of triangles counter
-	bool showPlayers = true; // switch for player paths rendering
-	int selectedCamPos = -1; // selected camera position (glm::vec3) on its path
-	bool showCamera = true; // switch whether camera path should be rendered
-	bool curves = false; // switch between staight lines and curvy camera movement
-	float xMinWorld = 0, xMaxWorld = 1, yMinWorld = 0, yMaxWorld = 1, zMinWorld = 0, zMaxWorld = 1; // variables for the bounding box manipulation
-	std::vector<float> jointSpeeds;
-	int nPaths = 0;
+	bool wireframe = false;
+	bool playerCubes = false; // Include player proxy geometry in the model export.
+	int selectedPath = -1; // List selections use -1 for no selection.
+	int selectedPlayer = -1;
+	int randomSampling = 1; // Sampling parameter passed to mesh import.
+	uint32_t nFaces = 0; // Total imported triangle count.
+	bool showPlayers = true;
+	int selectedCamPos = -1;
+	bool showCamera = true;
+	bool curves = false; // Straight segments or Catmull-Rom interpolation.
+	// Normalized offsets (Min) and sizes (Max) relative to the full scene extents.
+	float xMinWorld = 0, xMaxWorld = 1, yMinWorld = 0, yMaxWorld = 1, zMinWorld = 0, zMaxWorld = 1;
+	std::vector<float> jointSpeeds; // Interpolation speeds at original camera anchors.
+	int nPaths = 0; // Requested number of exported player paths.
 	bool fps30 = false;
 
-	// rendering data
-	std::vector<RenderMesh> renderMesh; //contains rendering meshes
-	std::vector<Player> players; // list of all player paths
-	Camera cameraPoints; // list of all camera points (extracted from selected player)
-	std::vector<Mesh> meshes; //contains export meshes
+	// Retain CPU geometry for exports and separate GPU batches for scene rendering.
+	std::vector<RenderMesh> renderMesh;
+	std::vector<Player> players; // CPU paths and their GPU visualization handles.
+	Camera cameraPoints; // Editable camera path derived from a player path.
+	std::vector<Mesh> meshes;
 	BoundingBox box;
 
-	// camera variables
+	// Camera path visualization handles and interactive view vectors.
 	GLuint camVAO;
 	GLuint camVBO;
 	GLuint pointVAO;
@@ -283,28 +252,27 @@ int main()
 	glm::vec3 target = glm::vec3(0.0f);
 	glm::vec3 up; // vectors for camera setup
 
-	// camera walkthrough movement variables
-	auto lastUpdate = clockupdate::now(); // real time delta for movement
-	int nextPoint = -1; // next anchor point for camera movement
-	float timeDelta = -1; // last update delta for movement
-	float viewT = -1;
-	enum ProgramState cameraState = CAM_STATIONARY; // camera mode switch
-	std::vector<ArcLengthTable> pathLUT; // // experimental camera movement implementation
-	glm::vec3 lastPos; // last position of the moving camera
-	PathsExport pExport;
+	// Walkthrough playback state. Each LUT segment spans one second between original anchors.
+	auto lastUpdate = clockupdate::now();
+	int nextPoint = -1; // Current LUT segment index.
+	float timeDelta = -1; // Elapsed time within the current segment during playback.
+	enum ProgramState cameraState = CAM_STATIONARY;
+	std::vector<ArcLengthTable> pathLUT;
 
 
-	// mouse movement variables
-	float rotX = 0.0f, rotY = 0.0f; // camera variables
-	float distance = 5.0f; // camera movement variable
-	float yaw = 0.0f; // camera rotation variable
-	float pitch = 0.0f; // camera rotation variable
-	glm::vec2 pan(0.0f); // camera rotation variable
+	// Interactive orbit camera parameters.
+	float rotX = 0.0f, rotY = 0.0f;
+	float distance = 5.0f; // Distance from the orbit target.
+	float yaw = 0.0f;
+	float pitch = 0.0f;
+	glm::vec2 pan(0.0f);
 
 	const double fpsLimit = 1.0 / 60.0;
-	double lastUpdateTime = 0;  // number of seconds since the last loop
-	double lastFrameTime = 0;   // number of seconds since the last frame
+	double lastUpdateTime = 0;  // Timestamp of the latest UI/render iteration.
+	double lastFrameTime = 0;   // Intended frame-limiting timestamp (currently not updated).
 	int exportCOunter = 0;
+
+	//main loop
 	while (!glfwWindowShouldClose(window)) {
 
 		double now = glfwGetTime();
@@ -363,13 +331,15 @@ int main()
 				}
 				ImGui::SameLine();
 				if (ImGui::Button("Load and render") && !paths.empty()) {
+					ClearRenderMeshes(renderMesh);
 					nFaces = 0;
 					BoundingBox tmp;
 					xMinWorld = 0, xMaxWorld = 1, yMinWorld = 0, yMaxWorld = 1, zMinWorld = 0, zMaxWorld = 1;
 					float moveSpeed = 5.0f;
 					float zoomSpeed = 5.0f;
 					box = tmp;
-					meshes = importMesh(paths, renderMesh, randomSampling, box, &target);
+					meshes = importMesh(paths, randomSampling, box, &target);
+					renderMesh = BuildRenderMeshes(meshes);
 					direction.x = target.x - 1.0f;
 					direction.y = target.y;
 					direction.z = target.z - 1.0f;
@@ -392,6 +362,7 @@ int main()
 				}
 				ImGui::SameLine();
 				if (ImGui::Button("Clear View")) {
+					ClearRenderMeshes(renderMesh);
 					meshes.clear();
 					renderMesh.clear();
 				}
@@ -418,10 +389,10 @@ int main()
 						if (xMaxWorld != 1 || xMinWorld != 0 ||
 							yMaxWorld != 1 || yMinWorld != 0 ||
 							zMaxWorld != 1 || zMinWorld != 0) {
-							exportReduced(meshes, savePath, box, playerCubes, players, nPaths);
+							exportMeshes(meshes, savePath, playerCubes, players, nPaths, true, box);
 						}
 						else {
-							exportMeshes(meshes, savePath, playerCubes, players, nPaths);
+							exportMeshes(meshes, savePath, playerCubes, players, nPaths, false, box);
 						}
 					}
 				}
@@ -453,7 +424,7 @@ int main()
 			if (cameraState == CAM_STATIONARY) {
 				// window 4 setup - bounding box size manipulation
 				ImGui::SetNextWindowPos(ImVec2(0, 880.0f / 1080.0f * display.y), ImGuiCond_Once);
-				ImGui::SetNextWindowSize(ImVec2(display.x, 200.0f / 1080.0f * display.y), ImGuiCond_Once);
+				ImGui::SetNextWindowSize(ImVec2(1520.0f / 1920.0f * display.x, 200.0f / 1080.0f * display.y), ImGuiCond_Once);
 				ImGui::Begin("Bounding box");
 				ImGui::SliderFloat("X size", &xMaxWorld, 0.0f, 1.0f);
 				ImGui::SameLine();
@@ -493,25 +464,28 @@ int main()
 				ImGui::Begin("Player paths");
 				ImGui::Checkbox("Show Paths", &showPlayers);
 				if (ImGui::Button("Load players")) {
-					std::string selectedPath = openFile();
+					std::string path = openFile();
 
-					if (!selectedPath.empty()) {
-						std::string path = selectedPath;
+					if (!path.empty()) {
+						ClearPlayerBuffers(players);
 						players = importPlayers(path, box);
+						UploadPlayerPaths(players);
+						selectedPlayer = -1;
 					}
 				}
-				if (ImGui::Button("Remove selection") && selectedPlayer != -1) {
-					std::vector<Player> tmp;
-					for (size_t i = 0; i < players.size(); ++i) {
-						if (i != selectedPlayer) {
-							players[i].id = i;
-							players[i].name = "player_" + std::to_string(i);
-							tmp.push_back(players[i]);
-						}
-					}
-					players = tmp;
-					selectedPlayer = -1;
+				if (ImGui::Button("Remove selection") && selectedPlayer >= 0
+					&& selectedPlayer < static_cast<int>(players.size())) {
 
+					DeletePlayerBuffer(players[selectedPlayer]);
+
+					players.erase(players.begin() + selectedPlayer);
+
+					for (size_t i = 0; i < players.size(); ++i) {
+						players[i].id = static_cast<int>(i);
+						players[i].name = "player_" + std::to_string(i);
+					}
+
+					selectedPlayer = -1;
 				}
 				if (ImGui::Button("Export paths")) {
 					std::string savePath = saveFileTxt();
@@ -542,6 +516,7 @@ int main()
 				ImGui::SameLine();
 				ImGui::Checkbox("Curves path", &curves);
 				if (ImGui::Button("Import from selected player") && selectedPlayer != -1) {
+					selectedCamPos = -1;
 					cameraPoints.positions = players[selectedPlayer].positions;
 					cameraPoints.origSize = cameraPoints.positions.size();
 					cameraPoints.original = std::vector<bool>(cameraPoints.positions.size(), true);
@@ -568,93 +543,77 @@ int main()
 
 				ImGui::SameLine();
 
-				if (ImGui::Button("Remove point") && selectedCamPos != -1) {
+				if (ImGui::Button("Remove point") && selectedCamPos >= 0
+					&& selectedCamPos < static_cast<int>(cameraPoints.positions.size())) {
+					if (cameraPoints.original[selectedCamPos]) {
+						cameraPoints.origSize--;
+					}
 					cameraPoints.positions.erase(cameraPoints.positions.begin() + selectedCamPos);
 					cameraPoints.original.erase(cameraPoints.original.begin() + selectedCamPos);
-					cameraPoints.origSize--;
+					selectedCamPos = -1;
 				}
 
-				if (ImGui::Button("Add point before") && selectedCamPos != -1) {
-					glm::vec3 newPos = glm::vec3(0.0f);
-					if (selectedCamPos == 0) {
-						newPos.x -= 1.0f;
-
-					}
-					else {
-						newPos = cameraPoints.positions[selectedCamPos - 1] + 0.5f * (cameraPoints.positions[selectedCamPos] - cameraPoints.positions[selectedCamPos - 1]);
-					}
+				// Insert intermediate points only between existing control points.
+				if (ImGui::Button("Add point before") && selectedCamPos > 0
+					&& selectedCamPos < static_cast<int>(cameraPoints.positions.size())) {
+					glm::vec3 newPos = 0.5f * (cameraPoints.positions[selectedCamPos - 1]
+						+ cameraPoints.positions[selectedCamPos]);
 					cameraPoints.positions.emplace(cameraPoints.positions.begin() + selectedCamPos, newPos);
 					cameraPoints.original.emplace(cameraPoints.original.begin() + selectedCamPos, false);
-
 				}
 
 				ImGui::SameLine();
-				if (ImGui::Button("Add point after") && selectedCamPos != -1) {
-					glm::vec3 newPos = glm::vec3(0.0f);
-					if (selectedCamPos == cameraPoints.positions.size()) {
-						newPos.x += 1.0f;
-					}
-					else {
-						newPos = cameraPoints.positions[selectedCamPos] + 0.5f * (cameraPoints.positions[selectedCamPos + 1] - cameraPoints.positions[selectedCamPos]);
-					}
+				if (ImGui::Button("Add point after") && selectedCamPos >= 0
+					&& selectedCamPos + 1 < static_cast<int>(cameraPoints.positions.size())) {
+					glm::vec3 newPos = 0.5f * (cameraPoints.positions[selectedCamPos]
+						+ cameraPoints.positions[selectedCamPos + 1]);
 					cameraPoints.positions.emplace(cameraPoints.positions.begin() + selectedCamPos + 1, newPos);
 					cameraPoints.original.emplace(cameraPoints.original.begin() + selectedCamPos + 1, false);
 				}
-				if (ImGui::Button("Export camera") && cameraPoints.positions.size() > 0) {
+				if (ImGui::Button("Export camera") && cameraPoints.positions.size() > 1) {
 					std::string savePath = saveFileTxt();
 					if (!savePath.empty()) {
-						cameraState = curves ? CAM_CURVE : CAM_POLY;
-						pathLUT = cameraState == CAM_CURVE ? GetPathCurves(cameraPoints) : GetPathLines(cameraPoints);
-						jointSpeeds.resize(pathLUT.size() + 1);
+						pathLUT = GetPath(cameraPoints, curves);
+						jointSpeeds = CalculateJointSpeeds(pathLUT);
 
-						if (!pathLUT.empty())
-						{
-							jointSpeeds.front() = pathLUT.front().length;
-							jointSpeeds.back() = pathLUT.back().length;
-
-							for (size_t i = 1; i < pathLUT.size(); ++i)
-							{
-								float a = pathLUT[i - 1].length;
-								float b = pathLUT[i].length;
-
-								jointSpeeds[i] = std::min(a, b);
-							}
+						if (!pathLUT.empty()) {
+							exportCamera(savePath, pathLUT, jointSpeeds);
 						}
-						cameraState = CAM_STATIONARY;
-						exportCamera(savePath, pathLUT, jointSpeeds);
+						else {
+							std::cerr << "Cannot export an invalid camera path." << std::endl;
+						}
 					}
 				}
 
 				ImGui::SameLine();
-				if (ImGui::Button("Move camera") && cameraState == CAM_STATIONARY && cameraPoints.positions.size() > 0) {
-					cameraState = curves ? CAM_CURVE : CAM_POLY;
+				if (ImGui::Button("Move camera") && cameraState == CAM_STATIONARY
+					&& cameraPoints.positions.size() > 1) {
+					pathLUT = GetPath(cameraPoints, curves);
+					jointSpeeds = CalculateJointSpeeds(pathLUT);
 
-					pathLUT = cameraState == CAM_CURVE
-						? GetPathCurves(cameraPoints)
-						: GetPathLines(cameraPoints);
+					if (!pathLUT.empty()) {
+						nextPoint = 0;
 
-					// Calculate joint speeds once, after building the LUT
-					jointSpeeds.resize(pathLUT.size() + 1);
-
-					if (!pathLUT.empty())
-					{
-						jointSpeeds.front() = pathLUT.front().length;
-						jointSpeeds.back() = pathLUT.back().length;
-
-						for (size_t i = 1; i < pathLUT.size(); ++i)
-						{
-							float a = pathLUT[i - 1].length;
-							float b = pathLUT[i].length;
-
-							jointSpeeds[i] = std::min(a, b);
+						// Control point indices include inserted points; LUT indices do not.
+						if (selectedCamPos >= 0
+							&& selectedCamPos < static_cast<int>(cameraPoints.original.size())) {
+							int anchorCount = static_cast<int>(std::count(
+								cameraPoints.original.begin(),
+								cameraPoints.original.begin() + selectedCamPos + 1,
+								true
+							));
+							nextPoint = std::clamp(
+								anchorCount - 1, 0, static_cast<int>(pathLUT.size()) - 1
+							);
 						}
+
+						timeDelta = 0.0f;
+						lastUpdate = clockupdate::now();
+						cameraState = CAM_MOVING;
 					}
-
-					nextPoint = selectedCamPos > 0 ? selectedCamPos : 0;
-
-					timeDelta = 0.0f;
-					lastUpdate = clockupdate::now();
-					lastPos = cameraPoints.positions[nextPoint];
+					else {
+						std::cerr << "Cannot move along an invalid camera path." << std::endl;
+					}
 				}
 				ImGui::SameLine();
 				if (ImGui::Button("Cancel movement") && cameraState != CAM_STATIONARY) {
@@ -730,7 +689,6 @@ int main()
 			}
 
 
-
 			// update bounding box parametres
 			box.Xminus = box.lim_Xminus + xMinWorld * (box.lim_Xplus - box.lim_Xminus);
 			box.Yminus = box.lim_Yminus + yMinWorld * (box.lim_Yplus - box.lim_Yminus);
@@ -795,7 +753,7 @@ int main()
 							timeDelta -= 1.0f;
 							nextPoint++;
 						}
-						int limit = static_cast<int>(pathLUT.size()) - 2;
+						int limit = static_cast<int>(pathLUT.size());
 						if (nextPoint >= limit) {
 							//std::cout << "NextPoint is " << nextPoint << ", cancelling" << std::endl;
 							cameraState = CAM_STATIONARY;
@@ -809,8 +767,6 @@ int main()
 				glm::mat4 view;
 				glm::mat4 model;
 				glm::mat4 proj;
-				glm::vec3 targetTMP;
-				int viewSegment;
 				switch (cameraState)
 				{
 				case CAM_STATIONARY:
@@ -823,102 +779,25 @@ int main()
 						0.1f
 					);
 					break;
-				case CAM_POLY:
-					// Camera position using Hermite speed transition
-					cameraPos = EvaluateHermiteArcLength(
-						pathLUT[nextPoint],
-						timeDelta,
-						jointSpeeds[nextPoint],
-						jointSpeeds[nextPoint + 1]
-					);
-
-					// Look-ahead time
-					viewT = timeDelta + 0.5f;
-
-					viewSegment = nextPoint;
-
-					if (viewT >= 1.0f)
-					{
-						viewT -= 1.0f;
-
-						if (viewSegment + 1 < static_cast<int>(pathLUT.size()))
-							viewSegment++;
-						else
-							viewT = 1.0f;
-					}
-
-					// Target using the same Hermite interpolation
-					targetTMP = EvaluateHermiteArcLength(
-						pathLUT[viewSegment],
-						viewT,
-						jointSpeeds[viewSegment],
-						jointSpeeds[viewSegment + 1]
+				case CAM_MOVING: {
+					const CameraPose pose = EvaluateCameraPose(
+						pathLUT, jointSpeeds, nextPoint, timeDelta
 					);
 
 					view = glm::lookAt(
-						cameraPos,
-						targetTMP,
+						pose.position,
+						pose.target,
 						glm::vec3(0.0f, 1.0f, 0.0f)
 					);
 
 					model = glm::mat4(1.0f);
-
 					proj = glm::infinitePerspective(
 						glm::radians(45.0f),
 						static_cast<float>(w) / h,
 						0.1f
 					);
-
-					lastPos = cameraPos;
 					break;
-				case CAM_CURVE:
-					// Camera position using Hermite speed transition
-					cameraPos = EvaluateHermiteArcLength(
-						pathLUT[nextPoint],
-						timeDelta,
-						jointSpeeds[nextPoint],
-						jointSpeeds[nextPoint + 1]
-					);
-
-					// Look-ahead time
-					viewT = timeDelta + 0.5f;
-
-					viewSegment = nextPoint;
-
-					if (viewT >= 1.0f)
-					{
-						viewT -= 1.0f;
-
-						if (viewSegment + 1 < static_cast<int>(pathLUT.size()))
-							viewSegment++;
-						else
-							viewT = 1.0f;
-					}
-
-					// Target using the same Hermite interpolation
-					targetTMP = EvaluateHermiteArcLength(
-						pathLUT[viewSegment],
-						viewT,
-						jointSpeeds[viewSegment],
-						jointSpeeds[viewSegment + 1]
-					);
-
-					view = glm::lookAt(
-						cameraPos,
-						targetTMP,
-						glm::vec3(0.0f, 1.0f, 0.0f)
-					);
-
-					model = glm::mat4(1.0f);
-
-					proj = glm::infinitePerspective(
-						glm::radians(45.0f),
-						static_cast<float>(w) / h,
-						0.1f
-					);
-
-					lastPos = cameraPos;
-					break;
+				}
 				default:
 					std::cout << "ERROR: Undefined camera state!" << std::endl;
 					break;
@@ -944,7 +823,7 @@ int main()
 
 				for (auto& mesh : renderMesh) {
 					glBindVertexArray(mesh.VAO);
-					glDrawElements(GL_TRIANGLES, mesh.triangles.size(), GL_UNSIGNED_INT, 0);
+					glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, 0);
 				}
 			}
 			if (!players.empty() && showPlayers && cameraState == CAM_STATIONARY) {
@@ -1005,6 +884,7 @@ int main()
 
 				glBindVertexArray(0);
 			}
+
 			ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
 			glfwSwapBuffers(window);
@@ -1014,7 +894,10 @@ int main()
 	ImGui_ImplOpenGL3_Shutdown();
 	ImGui_ImplGlfw_Shutdown();
 	ImGui::DestroyContext();
-
+	ClearRenderMeshes(renderMesh);
+	ClearRenderMeshes(renderMesh);
+	ClearPlayerBuffers(players);
+	glfwTerminate();
 	glfwTerminate();
 
 	return 0;

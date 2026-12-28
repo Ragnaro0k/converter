@@ -101,15 +101,3 @@ def load_players(path):
             player_data.append(player)
 
     return player_data
-
-def get_players_transform(path):
-    stage = Usd.Stage.Open(path)
-
-    transform = []
-
-    for prim in stage.Traverse():
-        name = str(prim.GetName())
-        if "player" in name:
-            matrix = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(time=1)
-            transform.append(np.array(matrix, dtype=np.float32))
-    return transform
