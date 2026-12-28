@@ -1,0 +1,1 @@
+These are pre-build .usda files mean for loading a single tile from the Caldera map. Paste them into the root directory of the Caldera data set. After that, they may be used to load tiles into the Converter program, or into usdview

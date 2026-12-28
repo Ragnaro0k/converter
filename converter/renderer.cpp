@@ -3,9 +3,13 @@
 #include <utility>
 #include <GLFW/glfw3.h>
 
-/** Maximum number of triangles per buffer */
+// Target vertex count per batch.
 const size_t MAX_VERTICES_PER_BUFFER = 1'000'000;
 
+
+/**
+ * Creates an indexed, position-only GPU mesh from the supplied CPU data.
+ */
 RenderMesh UploadRenderMesh(const std::vector<glm::vec3>& vertices, const std::vector<uint32_t>& triangles) {
 	RenderMesh mesh;
 	mesh.indexCount = static_cast<GLsizei>(triangles.size());

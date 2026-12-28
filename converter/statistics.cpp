@@ -9,8 +9,16 @@
 
 
 /**
-* @return Total sum of cells covered by triangles
-*/
+ * Counts triangle AABB overlaps with a regular 3D grid inside the bounding box.
+ * Each cell stores the number of triangle AABBs mapped to it.
+ *
+ * @param segmentsAABB Flattened grid of per-cell overlap counts.
+ * @param meshes Meshes whose triangles are analyzed.
+ * @param box Spatial bounds of the grid.
+ * @param xStep, yStep, zStep Cell dimensions along the corresponding axes.
+ * @param segmentsRow Number of cells along each axis.
+ * @return Total triangle-cell overlap count, including repeated hits to the same cell.
+ */
 int getAABBvector(std::vector<int>& segmentsAABB, const std::vector<Mesh>& meshes, BoundingBox& box,
 	float xStep, float yStep, float zStep, const int segmentsRow) {
 
@@ -68,7 +76,7 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 	float sizeZ = -1;
 	float volume = -1;
 	float density = -1; // triangles divided by volume; triangles per cubic metre
-	float avArea = 0; // average surface of a triangle - expand to contain more data?
+	float avArea = 0; // Accumulates triangle areas before calculating their mean.
 	float distribution = 0;
 	float occupancyRatio = -1;
 	int objects = 0;
@@ -84,6 +92,8 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 	float yStep = sizeY / segmentsRow;
 	float zStep = sizeZ / segmentsRow;
 
+	// Compare two occupancy approximations: one cell per triangle centroid
+	// versus all cells spanned by each triangle's bounding box.
 	std::vector<int> segments(segmentsRow * segmentsRow * segmentsRow, 0);
 	std::vector<int> segmentsAABB(segmentsRow * segmentsRow * segmentsRow, 0);
 	int AABBcoverage = getAABBvector(segmentsAABB, reducedMeshes, box, xStep, yStep, zStep, segmentsRow);
@@ -96,14 +106,12 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 		verts += m.vertices.size();
 
 		for (int i = 0; i < m.triangles.size(); i += 3) {
-			//std::cout << "vectors" << std::endl;
 			glm::vec3 vec1 = glm::vec3(m.vertices[m.triangles[i + 1]] - m.vertices[m.triangles[i]]);
 			glm::vec3 vec2 = glm::vec3(m.vertices[m.triangles[i + 2]] - m.vertices[m.triangles[i]]);
 			float area = glm::length(glm::cross(vec1, vec2)) / 2;
 			avArea += area;
 
-			//calculate distribution data
-			//std::cout << "distribution" << std::endl;
+			// Assign each triangle to the cell containing its centroid, clamped to the grid.
 			glm::vec3 centroid = glm::vec3(m.vertices[m.triangles[i]] + m.vertices[m.triangles[i + 1]] + m.vertices[m.triangles[i + 2]]);
 			centroid /= 3;
 			int x = (centroid.x - box.Xminus) / xStep;
@@ -113,18 +121,17 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 			y = std::clamp(y, 0, segmentsRow - 1);
 			z = std::clamp(z, 0, segmentsRow - 1);
 
-			//std::cout << "segments" << std::endl;
 			segments[y * segmentsRow + x + z * segmentsRow * segmentsRow]++;
 
 
 		}
 
 	}
-	std::cout << "Calculating avg area..." << std::endl;
+	// Convert the average area from square metres to square centimetres.
 	avArea = (avArea / static_cast<float>(triangles)) * 10000;
 	density = static_cast<float>(triangles) / volume;
 
-	//evaluate distribution
+	// Shannon entropy of the triangle counts in non-empty centroid cells.
 	int fullCells = 0;
 	for (auto& cell : segments) {
 		if (cell > 0) {
@@ -134,23 +141,23 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 		}
 	}
 
-	//normalize
+	// Normalize by the maximum entropy for the number of occupied cells.
+	// A single occupied cell has zero maximum entropy.
 	if (fullCells > 0) distribution = distribution / glm::log2(static_cast<float>(fullCells));
 
-	std::cout << "full cells: " << fullCells << std::endl;
-
-	//occupancy ratio
+	
+	// Percentage of grid cells containing at least one triangle centroid.
 	occupancyRatio = (static_cast<float>(fullCells) / static_cast<float>(segmentsRow * segmentsRow * segmentsRow)) * 100;
 	double mean = static_cast<double>(triangles) /
 		static_cast<double>(fullCells);
 	double squaredSum = 0.0;
-	std::cout << "Opening file..." << std::endl;
-	//fname.replace(fname.end() - 4, fname.end(), "_stats.txt");
 	std::ofstream file(fname);
 	if (!file.is_open()) {
 		throw std::runtime_error("Cannot open file: " + fname + "_stats.txt");
 	}
 
+	// Coefficient of variation: standard deviation divided by the mean
+	// triangle count, considering occupied centroid cells only.
 	for (auto cell : segments)
 	{
 		if (cell > 0)
@@ -163,6 +170,8 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 	double stddev = std::sqrt(variance);
 	cv = stddev / mean;
 
+	// Gini coefficient measures inequality of counts among occupied cells.
+	// Sort the counts to evaluate the rank-weighted formula.
 	std::vector<int> occupancies;
 	for (auto cell : segments) {
 		if (cell > 0) occupancies.push_back(cell);
@@ -178,6 +187,7 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 	double n = static_cast<double>(occupancies.size());
 	double gini = (2.0 * weightedSum) / (n * sum) - (n + 1.0) / n;
 
+	// Including empty cells measures inequality over the entire grid.
 	std::sort(segments.begin(), segments.end());
 	sum = 0.0;
 	weightedSum = 0.0;
@@ -189,6 +199,8 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 	double n2 = static_cast<double>(segments.size());
 	double giniFull = (2.0 * weightedSum) / (n2 * sum) - (n2 + 1.0) / n2;
 
+	// AABB entropy and occupancy currently count only cells with multiple
+	// overlaps, while AABBcoverage counts all triangle-cell overlaps.
 	int AABBfullCells = 0;
 	float AABBdistribution = 0;
 	for (auto& cell : segmentsAABB) {
@@ -201,9 +213,12 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 	if (AABBfullCells > 1) AABBdistribution = AABBdistribution / glm::log2(static_cast<float>(AABBfullCells));
 	else AABBdistribution = 0;
 
+	// Average number of grid cells spanned by one triangle's AABB.
 	double avgTriangleSegments = static_cast<double>(AABBcoverage) / static_cast<double>(triangles);
 	float AABBoccupancyRatio = (static_cast<float>(AABBfullCells) / static_cast<float>(segmentsRow * segmentsRow * segmentsRow)) * 100;
 
+	// Repeat the Gini calculation for AABB overlap counts, including
+	// singly occupied cells in the non-empty set.
 	std::vector<int> AABBoccupancies;
 	for (auto cell : segmentsAABB) {
 		if (cell > 0) AABBoccupancies.push_back(cell);
@@ -219,6 +234,7 @@ void exportStats(const std::vector<Mesh>& meshes, std::string fname, bool reduce
 	double AABBn = static_cast<double>(AABBoccupancies.size());
 	double AABBgini = (2.0 * AABBweightedSum) / (AABBn * AABBsum) - (AABBn + 1.0) / AABBn;
 
+	// AABB Gini coefficient over all cells, including empty cells.
 	std::sort(segmentsAABB.begin(), segmentsAABB.end());
 	AABBsum = 0.0;
 	AABBweightedSum = 0.0;
