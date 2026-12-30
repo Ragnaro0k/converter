@@ -9,7 +9,6 @@
 #include "imgui.h"
 #include "backends/imgui_impl_glfw.h"
 #include "backends/imgui_impl_opengl3.h"
-#include <pybind11/embed.h>
 #include <vector>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -190,7 +189,6 @@ int main()
 		std::cerr << "Failed to initialize GLFW!" << std::endl;
 		return -1;
 	}
-	pybind11::scoped_interpreter guard{};
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
 

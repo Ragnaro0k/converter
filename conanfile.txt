@@ -1,0 +1,7 @@
+[requires]
+openusd/26.08
+glfw/3.4
+
+[generators]
+CMakeDeps
+CMakeToolchain

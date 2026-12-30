@@ -3,7 +3,6 @@
 #include <vector>
 #include <iostream>
 #include <fstream>
-#include <pybind11/embed.h>
 #include <unordered_set>
 #include <utility>
 #include <glm/gtc/matrix_transform.hpp>
@@ -11,6 +10,11 @@
 #include <filesystem>
 #include <algorithm>
 
+#include <pxr/base/gf/vec3d.h>
+#include <pxr/base/vt/value.h>
+#include <pxr/usd/usd/stage.h>
+#include <pxr/usd/usd/primRange.h>
+#include <pxr/usd/usd/attribute.h>
 
 // Apply the same Z-up to Y-up rotation and 0.025 scale as imported scene meshes.
 void RotatePlayers(std::vector<Player>& players) {
@@ -37,7 +41,6 @@ void FilterPositions(Player& player, BoundingBox& box) {
 	player.positions = newPositions;
 }
 
-namespace py = pybind11;
 
 
 std::vector<Player> GetPathsCount(std::vector<Player> players, int nPaths){
@@ -177,55 +180,92 @@ void ExportPaths(const std::string& pName, const std::vector<Player>& players, i
 }
 
 
-std::vector<Player> importPlayers(const std::string& path, BoundingBox& box){
-	std::vector<Player> players;
+/**
+ * Loads player trajectories from time codes 1 to 900,
+ * transforms them into scene coordinates and filters them
+ * according to the selected bounding box.
+ */
+std::vector<Player> importPlayers(
+    const std::string& path, BoundingBox& box)
+{
+    std::vector<Player> players;
 
-	try {
-		py::module loader = py::module::import("usd_loader");
-		py::list pyPlayers = loader.attr("load_players")(path).cast<py::list>();
+    auto stage = pxr::UsdStage::Open(path);
 
-		players.reserve(pyPlayers.size());
+    if (!stage) {
+        std::cerr << "Failed to open player USD file\n";
+        return players;
+    }
 
-		int counter = 0;
+    for (const auto& prim : stage->Traverse()) {
+        if (prim.GetName().GetString().find("player")
+            == std::string::npos)
+            continue;
 
-		for (auto player : pyPlayers) {
-			Player tmp{};
-			tmp.name = "player_" + std::to_string(counter++);
+        const auto translateAttr =
+            prim.GetAttribute(pxr::TfToken("xformOp:translate"));
 
-			py::list positions = player.cast<py::list>();
-			tmp.positions.reserve(positions.size());
+        const auto lifeAttr =
+            prim.GetAttribute(pxr::TfToken("primvars:life"));
 
-			for (auto position : positions) {
-				py::tuple p = position.cast<py::tuple>();
+        if (!translateAttr)
+            continue;
 
-				tmp.positions.emplace_back(
-					p[0].cast<float>(),
-					p[1].cast<float>(),
-					p[2].cast<float>()
-				);
-			}
+        Player player{};
+        double life = 0.0;
 
-			players.push_back(std::move(tmp));
-		}
-	}
-	catch (const py::error_already_set& e) {
-		std::cerr << "Python error: " << e.what() << std::endl;
-		return {};
-	}
+        for (int frame = 1; frame <= 900 && life < 1.0; ++frame) {
+            const pxr::UsdTimeCode time(frame);
 
-	RotatePlayers(players);
+            // Missing life attributes are treated as zero.
+            pxr::VtValue lifeValue;
+            life = 0.0;
 
-	for (auto& p : players) {
-		FilterPositions(p, box);
-	}
+            if (lifeAttr && lifeAttr.Get(&lifeValue, time)) {
+                lifeValue.Cast<double>();
 
-	std::erase_if(players, [](const Player& p) {
-		return p.positions.size() < 2;
-		});
+                if (lifeValue.IsHolding<double>())
+                    life = lifeValue.Get<double>();
+            }
 
-	for (size_t i = 0; i < players.size(); ++i) {
-		players[i].id = static_cast<int>(i);
-	}
+            // Handle different USD translation precisions.
+            pxr::VtValue position;
 
-	return players;
+            if (!translateAttr.Get(&position, time))
+                continue;
+
+            position.Cast<pxr::GfVec3d>();
+
+            if (!position.IsHolding<pxr::GfVec3d>())
+                continue;
+
+            const auto& p = position.Get<pxr::GfVec3d>();
+
+            player.positions.emplace_back(
+                static_cast<float>(p[0]),
+                static_cast<float>(p[1]),
+                static_cast<float>(p[2])
+            );
+        }
+
+        players.push_back(std::move(player));
+    }
+
+    RotatePlayers(players);
+
+    for (auto& player : players)
+        FilterPositions(player, box);
+
+    // Remove paths that cannot produce an animation segment.
+    std::erase_if(players, [](const Player& p) {
+        return p.positions.size() < 2;
+        });
+
+    // Keep player IDs and names consistent after filtering.
+    for (size_t i = 0; i < players.size(); ++i) {
+        players[i].id = static_cast<int>(i);
+        players[i].name = "player_" + std::to_string(i);
+    }
+
+    return players;
 }

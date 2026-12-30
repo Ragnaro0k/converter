@@ -5,8 +5,6 @@
 #include <fstream>
 #include <GLFW/glfw3.h>
 #include <string>
-#include <pybind11/embed.h>
-#include <pybind11/numpy.h>
 #include <cstdlib>
 #include <vector>
 #include <glm/gtc/type_ptr.hpp>
@@ -16,10 +14,20 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 #include "glm/ext.hpp"
+#include <algorithm>
+#include <exception>
 
+#include <pxr/base/gf/interval.h>
+#include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/vt/array.h>
+#include <pxr/usd/sdf/layer.h>
+#include <pxr/usd/usd/stage.h>
+#include <pxr/usd/usd/primRange.h>
+#include <pxr/usd/usdGeom/mesh.h>
+#include <pxr/usd/usdGeom/tokens.h>
+#include <pxr/usd/usdGeom/xformable.h>
+#include <pxr/usd/usdSkel/bakeSkinning.h>
 
-
-namespace py = pybind11;
 
 /**
 * Auxiliary container for mesh processing
@@ -85,80 +93,122 @@ std::vector<Mesh> CropMeshes(const std::vector<Mesh>& meshes, BoundingBox& box) 
 
 
 /**
- * Call the Python OpenUSD loader and copy returned geometry into C++ containers.
- * Assumes packed arrays of XYZ floats, face indices/counts, and a 4x4 transform
- * in the memory layout expected by glm::make_mat4.
+ * Loads visible USD meshes and their world transformations
+ * at time code 0 from a composed stage.
  */
-std::vector<RawMesh> loadFromPython(const std::vector<std::string>& paths) {
-	std::cout << "Starting python loader..." << std::endl;
+std::vector<RawMesh> LoadUsdMeshes(
+	const std::vector<std::string>& paths)
+{
 	std::vector<RawMesh> result;
-	pybind11::list pyPaths;
-	for (const auto& p : paths) {
-		pyPaths.append(p);
+
+	if (paths.empty())
+		return result;
+
+	const pxr::UsdTimeCode time(0.0);
+
+	// Compose the input files into a single anonymous layer.
+	auto layer = pxr::SdfLayer::CreateAnonymous(".usda");
+	layer->SetSubLayerPaths(paths);
+
+	auto stage = pxr::UsdStage::Open(layer);
+
+	if (!stage) {
+		std::cerr << "Failed to open USD stage\n";
+		return result;
 	}
-	std::cout << "Calling python..." << std::endl;
-	py::module loader = py::module::import("usd_loader");
-	py::object pyMeshes = loader.attr("load_meshes")(pyPaths);
-	std::cout << "Python returned " << std::endl;
-	int meshCount = 0;
-	int verts = 0;
-	int brushCounter = 0;
-	for (auto pyMesh : pyMeshes) {
-		meshCount++;
-		RawMesh mesh;
-		mesh.name = pyMesh["name"].cast<std::string>();
-		std::size_t found = mesh.name.find("sxmyjg cgyjc");
-		if (/*found == std::string::npos && !(mesh.name.substr(0, 3) == "geo")*/true) {
-			//mesh.mpu = pyMesh["mpu"].cast<float>();
 
-			py::array_t<float> points = pyMesh["points"].cast<py::array_t<float>>();
-			auto pbuf = points.request();
+	// Bake skeletal deformations at the selected time code.
+	std::cout << "Baking skinning...\n";
 
-			float* pdata = static_cast<float*>(pbuf.ptr);
-			size_t vertexCount = pbuf.shape[0];
+	if (!pxr::UsdSkelBakeSkinning(
+		pxr::UsdPrimRange(
+			stage->GetPseudoRoot(),
+			pxr::UsdTraverseInstanceProxies()
+		),
+		pxr::GfInterval(0.0, 0.0)))
+	{
+		std::cerr << "Warning: Skinning bake failed\n";
+	}
 
-			mesh.vertices.resize(vertexCount);
-			for (size_t i = 0; i < vertexCount; i++) {
-				mesh.vertices[i] = glm::vec3(
-					pdata[i * 3 + 0],
-					pdata[i * 3 + 1],
-					pdata[i * 3 + 2]
-				);
-			}
+	size_t vertexCount = 0;
 
-			py::array_t<uint32_t> indices = pyMesh["indices"].cast<py::array_t<uint32_t>>();
-			auto ibuf = indices.request();
+	// Include meshes referenced through instance proxies.
+	for (const auto& prim : pxr::UsdPrimRange(
+		stage->GetPseudoRoot(),
+		pxr::UsdTraverseInstanceProxies()))
+	{
+		if (!prim.IsA<pxr::UsdGeomMesh>())
+			continue;
 
-			uint32_t* idata = static_cast<uint32_t*>(ibuf.ptr);
-			mesh.indices.assign(idata, idata + ibuf.shape[0]);
+		pxr::UsdGeomImageable imageable(prim);
 
-			py::array_t<uint32_t> counts = pyMesh["counts"].cast<py::array_t<uint32_t>>();
-			auto cbuf = counts.request();
+		if (imageable.ComputeVisibility(time)
+			== pxr::UsdGeomTokens->invisible)
+			continue;
 
-			uint32_t* cdata = static_cast<uint32_t*>(cbuf.ptr);
-			mesh.counts.assign(cdata, cdata + cbuf.shape[0]);
+		const auto purpose = imageable.ComputePurpose();
 
-			py::array_t<float> matrix = pyMesh["matrix"].cast<py::array_t<float>>();
-			auto mbuf = matrix.request();
+		if (purpose != pxr::UsdGeomTokens->default_ &&
+			purpose != pxr::UsdGeomTokens->render)
+			continue;
 
-			float* mdata = static_cast<float*>(mbuf.ptr);
+		pxr::UsdGeomMesh usdMesh(prim);
 
-			mesh.transform =glm::make_mat4(
-					reinterpret_cast<float*>(mdata));
-			/*if (mesh.name.substr(0, 3) == "geo") {
-				std::cout << "Mesh " << mesh.name << "has matrix" << std::endl;
-				std::cout << glm::to_string(mesh.transform) << std::endl;
-				std::cout << std::endl;
-			}*/
+		pxr::VtArray<pxr::GfVec3f> points;
+		pxr::VtArray<int> indices;
+		pxr::VtArray<int> counts;
 
-			verts += mesh.vertices.size();
-			result.push_back(std::move(mesh));
+		if (!usdMesh.GetPointsAttr().Get(&points, time) ||
+			!usdMesh.GetFaceVertexIndicesAttr().Get(&indices, time) ||
+			!usdMesh.GetFaceVertexCountsAttr().Get(&counts, time))
+			continue;
+
+		if (points.empty())
+			continue;
+
+		// Protect triangulation from invalid mesh topology.
+		if (!pxr::UsdGeomMesh::ValidateTopology(
+			indices, counts, points.size()))
+			continue;
+
+		if (std::any_of(counts.cbegin(), counts.cend(),
+			[](int count) { return count < 3; }))
+			continue;
+
+		RawMesh mesh{};
+		mesh.name = prim.GetName().GetString();
+
+		mesh.vertices.reserve(points.size());
+
+		for (const auto& point : std::as_const(points)) {
+			mesh.vertices.emplace_back(
+				point[0], point[1], point[2]
+			);
 		}
 
+		mesh.indices.assign(indices.cbegin(), indices.cend());
+		mesh.counts.assign(counts.cbegin(), counts.cend());
+
+		const pxr::GfMatrix4d transform =
+			pxr::UsdGeomXformable(prim)
+			.ComputeLocalToWorldTransform(time);
+
+		// Convert USD row-vector convention to GLM column-vector convention.
+		for (int col = 0; col < 4; ++col) {
+			for (int row = 0; row < 4; ++row) {
+				mesh.transform[col][row] =
+					static_cast<float>(transform[col][row]);
+			}
+		}
+
+		vertexCount += mesh.vertices.size();
+
+		result.push_back(std::move(mesh));
 	}
-	//std::cout << brushCounter << " of brushes was located" << std::endl;
-	std::cout << meshCount << " of meshes imported" << std::endl;
-	std::cout << verts << " of vertices imported" << std::endl;
+
+	std::cout << result.size() << " meshes imported\n";
+	std::cout << vertexCount << " vertices imported\n";
+
 	return result;
 }
 
@@ -236,11 +286,13 @@ std::vector<Mesh> importMesh(const std::vector<std::string>& paths, int randSamp
 	box = BoundingBox{};
 
 	std::vector<RawMesh> rawMeshes;
+
 	try {
-		rawMeshes = loadFromPython(paths);
+		rawMeshes = LoadUsdMeshes(paths);
 	}
-	catch (py::error_already_set& e) {
-		std::cerr << "Python error:\n" << e.what() << std::endl;
+	catch (const std::exception& e) {
+		std::cerr << "USD loading error: " << e.what() << '\n';
+		return {};
 	}
 	std::cout << "Imported " << rawMeshes.size() << " meshes" << std::endl;
 	std::vector<Mesh> meshes;

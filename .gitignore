@@ -20,3 +20,8 @@ Thumbs.db
 
 __pycache__/
 *.pyc
+
+/CMakeUserPresets.json
+/build-deploy/
+/build-native/
+/dist-native/
